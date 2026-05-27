@@ -754,16 +754,28 @@ def position_size(opp: Opportunity, config: EngineConfig, current_asset_exposure
         max_cost = hc.max_order_cost.get(asset, 20.0)
         # Hourly: smaller base sizes
         base = 3.0
-        if opp.edge >= 0.14:
-            base = min(max_cost, 15.0)
+        if opp.edge >= 0.20:
+            base = min(max_cost, 12.0)
+        elif opp.edge >= 0.14:
+            base = min(max_cost, 8.0)
         elif opp.edge >= 0.10:
-            base = min(max_cost, 10.0)
+            base = min(max_cost, 5.0)
         elif opp.edge >= 0.06:
-            base = min(max_cost, 6.0)
+            base = min(max_cost, 3.0)
         if opp.volatility_regime == "violent":
-            base *= 0.3  # Even more cautious for hourly
-        elif opp.volatility_regime in {"mixed", "uptrend", "downtrend"}:
-            base *= 0.7
+            base *= 0.2  # Extreme caution for hourly violent
+        elif opp.volatility_regime in {"uptrend", "downtrend"}:
+            # In a trend, only allow bets OPPOSING the trend at reduced size
+            regime_opposing = (opp.volatility_regime == "uptrend" and opp.side == "no") or \
+                              (opp.volatility_regime == "downtrend" and opp.side == "yes")
+            if regime_opposing:
+                base *= 0.5  # Half size when fighting the trend
+            else:
+                base *= 0.3  # Even smaller when going WITH the trend (near-term reversal risk)
+        elif opp.volatility_regime == "mixed":
+            base *= 0.6
+        else:
+            base *= 0.8  # ranging: moderate reduction
         # Preferred window bonus
         if hc.preferred_window_minutes[0] <= opp.minutes_to_close <= hc.preferred_window_minutes[1]:
             base *= 1.0  # Neutral for preferred window
@@ -1184,6 +1196,68 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
     client = KalshiClient(env_path)
     now = datetime.now(UTC)
 
+    # ─── DAILY LOSS GATE ──────────────────────────────────────────────
+    # Check how much we've actually lost today from fills
+    try:
+        fills = client.get("/portfolio/fills", {"limit": 200})
+        today_fills_pnl = 0
+        today_date = now.strftime("%Y-%m-%d")
+        for f in fills.get("fills", []):
+            ft = f.get("created_time", "")
+            if ft.startswith(today_date):
+                realized = float(f.get("realized_pnl_cents", f.get("realized_pnl", 0)))
+                # Some fills show 0 pnl for pending — only count nonzero
+                if realized != 0:
+                    today_fills_pnl += realized
+        daily_loss_usd = abs(min(today_fills_pnl, 0)) / 100.0  # Only count losses
+    except Exception:
+        daily_loss_usd = float(os.environ.get("CURRENT_DAILY_LOSS_USD", "0"))
+
+    max_daily_loss = float(os.environ.get("BTC_MAX_DAILY_LOSS_USD", os.environ.get("MAX_DAILY_LOSS_USD", "8")))
+    # Also check session loss (opportunity mode)
+    session_loss_usd = abs(float(os.environ.get("SESSION_REALIZED_LOSS_USD", "0")))
+
+    # Write live daily loss to .env so the executor sees it too
+    env_content = Path(env_path).read_text(encoding="utf-8")
+    env_lines = env_content.splitlines()
+    new_lines = []
+    found_daily = False
+    found_session = False
+    for line in env_lines:
+        if line.startswith("CURRENT_DAILY_LOSS_USD="):
+            new_lines.append(f"CURRENT_DAILY_LOSS_USD={daily_loss_usd:.2f}")
+            found_daily = True
+        elif line.startswith("SESSION_REALIZED_LOSS_USD="):
+            total_session_loss = max(daily_loss_usd, session_loss_usd)
+            new_lines.append(f"SESSION_REALIZED_LOSS_USD={total_session_loss:.2f}")
+            found_session = True
+        else:
+            new_lines.append(line)
+    if not found_daily:
+        new_lines.append(f"CURRENT_DAILY_LOSS_USD={daily_loss_usd:.2f}")
+    if not found_session:
+        new_lines.append(f"SESSION_REALIZED_LOSS_USD={max(daily_loss_usd, session_loss_usd):.2f}")
+    Path(env_path).write_text("\n".join(new_lines), encoding="utf-8")
+
+    # HARD STOP: if daily loss exceeds max, block ALL trading
+    daily_loss_exceeded = daily_loss_usd >= max_daily_loss and max_daily_loss > 0
+    # Soft warning at 50% of daily loss
+    daily_loss_warning = daily_loss_usd >= max_daily_loss * 0.5 and max_daily_loss > 0
+
+    if daily_loss_exceeded:
+        print(f"⚠️ DAILY LOSS LIMIT REACHED: ${daily_loss_usd:.2f} >= ${max_daily_loss:.2f} max daily loss")
+        print("⛔ ALL TRADING BLOCKED. No orders will be submitted.")
+        # Still scan for monitoring but don't execute
+        execute = False
+
+    if daily_loss_warning and not daily_loss_exceeded:
+        print(f"⚠️ Daily loss warning: ${daily_loss_usd:.2f} / ${max_daily_loss:.2f} ({daily_loss_usd/max_daily_loss*100:.0f}%)")
+
+    # ─── REGIME-BASED HARD STOP FOR DOWNTREND ─────────────────────────
+    # If BTC is in sustained downtrend on hourly timeframe, restrict hourly YES bets
+    # (buying YES above current price in a falling market is the main loss driver)
+
+
     # 1. Portfolio (all crypto)
     portfolio = client.portfolio_state()
     crypto_positions = portfolio.get("crypto_positions", [])
@@ -1297,6 +1371,32 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
     all_ranked.sort(key=lambda o: (o.expected_value, o.edge, o.volume_24h), reverse=True)
     all_hourly_ranked.sort(key=lambda o: (o.expected_value, o.edge, o.volume_24h), reverse=True)
 
+    # ─── CONSECUTIVE HOUR DEATH SPIRAL GUARD ───────────────────────────
+    # If we already have hourly positions in multiple consecutive buckets
+    # (e.g., bought 13:00, 14:00, 15:00 buckets), check if they're all losing.
+    # If so, block further hourly entries to prevent the death spiral.
+    if hourly_positions and len(hourly_positions) >= 2:
+        hourly_buckets = sorted(set(hourly_bucket_key(p.get("ticker","")) for p in hourly_positions if p.get("ticker")))
+        if len(hourly_buckets) >= 2:
+            # Check how many consecutive hours we've had positions
+            hours = []
+            for bk in hourly_buckets:
+                m = re.search(r"(\d{2})$", bk)
+                if m:
+                    hours.append(int(m.group(1)))
+            if hours:
+                hours.sort()
+                consecutive = 1
+                for i in range(1, len(hours)):
+                    if hours[i] == hours[i-1] + 1:
+                        consecutive += 1
+                    else:
+                        consecutive = 1
+                if consecutive >= 2:
+                    print(f"⚠️ CONSECUTIVE HOURLY SPIRAL: {consecutive} consecutive hour buckets with active positions")
+                    print("⛔ Blocking new hourly entries to prevent death spiral")
+                    execute = False  # Still allow the scan to run, but don't execute
+
     # 5. Apply risk gates per opportunity — DAILY pass
     for opp in all_ranked[:config.top_n]:
         asset = opp.asset
@@ -1381,6 +1481,15 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
             risk = f"WATCHLIST: {asset} hourly not live-eligible"
         elif opp.volatility_regime == "violent":
             risk = "SKIP: violent regime — hourly markets too risky"
+
+        # ─── DOWNTREND RESTRICTION ─────────────────────────────────────
+        # Buying YES (betting price goes UP) in a downtrend is a loss driver.
+        # Block hourly YES bets when regime is downtrend.
+        # Block hourly NO bets when regime is uptrend.
+        if opp.volatility_regime == "downtrend" and opp.side == "yes":
+            risk = f"REJECTED: hourly YES in downtrend — price is falling, YES above current price is a losing bet"
+        if opp.volatility_regime == "uptrend" and opp.side == "no":
+            risk = f"REJECTED: hourly NO in uptrend — price is rising, NO below current price is a losing bet"
 
         # Hourly position caps
         if hourly_total_count >= hc.max_hourly_positions_total:
