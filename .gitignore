@@ -1,0 +1,71 @@
+# Environment & secrets
+.env
+.env.*
+!env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Temp / scratch files — prefixed with _ or just temp
+_*.py
+_*.cjs
+_*.mjs
+_*.js
+*.tmp
+*.err
+*.temp.*
+_ticket_temp.json
+
+# Output / data files
+active_market_snapshots.json
+active_markets_now.json
+weather_*.json
+watchlist_*.json
+watchdog_*.json
+watchdog_*.txt
+watchdog_*.tmp
+watchdog_watchlist_now/
+*.cron_now.json
+*.cron_now.err
+watchdog_timestamp.txt
+watchlist_markets_now.txt
+watchlist_memory.json
+synthetic_*.py
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Cron artifacts
+cron_out_*.txt
+
+# Scratch analysis
+temp_*.py
+temp_inspect.py
+temp_check.py
+analyze_candidates_now.py
+btc_scan_current.py
+btc_scan_now.py
+cron_scan_now.py
+inspect_current_candidates.py
+check_pnl.py
+save_state.py
+refresh_state_readonly.py
+other_crypto_probe.py
+scan_other_pairs_now.py
+probe_events.py
+scan_btc_events.py
+watchdog_probe.py
+watchdog_quality.py
+self_learning.py
+allowed_scan_tmp.py
+btc_ladder_check.py
