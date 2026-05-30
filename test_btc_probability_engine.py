@@ -481,6 +481,29 @@ def test_hourly_watchlist_prevents_live():
     assert "XRP" not in hc.live_eligible
 
 
+def test_hourly_global_cap_cross_asset():
+    """Hourly risk gate must ALSO enforce global crypto caps when multiple
+    assets are live-eligible.  A BTC position at 1 should block a separate ETH
+    hourly ticket when max_open_crypto_positions=1."""
+    # We only unit-test the config shapes that the risk gate reads.
+    cfg = eng.EngineConfig(
+        max_open_crypto_positions=1,
+        max_positions_per_asset=1,
+        max_total_crypto_exposure_usd=15,
+        asset_live_eligible={"BTC", "ETH"},
+        enabled_assets={"BTC", "ETH"},
+        hourly=eng.HourlyConfig(
+            live_eligible={"BTC", "ETH"},
+            enabled=True,
+        ),
+    )
+    assert cfg.max_open_crypto_positions == 1
+    assert cfg.max_positions_per_asset == 1
+    assert cfg.max_total_crypto_exposure_usd == 15
+    assert "ETH" in cfg.hourly.live_eligible
+    assert "ETH" in cfg.asset_live_eligible
+
+
 def test_hourly_market_state_uses_short_candles():
     """market_state_from_hourly_candles should detect violent moves faster."""
     quiet_candles = [

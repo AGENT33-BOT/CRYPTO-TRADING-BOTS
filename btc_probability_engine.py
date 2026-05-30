@@ -1275,6 +1275,26 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
         active_ticker_side.add((tick, side))
         active_event_keys.add(btc_event_key(tick))
 
+    # Hard anti-churn / anti-contradiction guard: once we have traded any
+    # strike/side in a BTC close bucket, do not enter another strike or the
+    # opposite side in that same bucket. The active-position guard above only
+    # sees currently open positions; a losing/settled fill can disappear from
+    # open positions while the engine may still see other markets in that event.
+    traded_event_keys: set[str] = set()
+    try:
+        fill_rows = client.get("/portfolio/fills", {"limit": 500}).get("fills", [])
+        for f in fill_rows:
+            tick = f.get("ticker", "")
+            if tick.startswith("KXBTCD"):
+                traded_event_keys.add(btc_event_key(tick))
+                side = (f.get("side") or "").lower()
+                if side in {"yes", "no"}:
+                    active_ticker_side.add((tick, side))
+    except Exception as e:
+        print(f"⚠️ Could not load recent fills for BTC same-bucket guard: {e}")
+
+    reserved_event_keys: set[str] = set(active_event_keys) | set(traded_event_keys)
+
     # 2. Scan markets for all enabled assets
     enabled = config.enabled_assets
     all_markets = client.scan_crypto_markets(enabled)
@@ -1418,8 +1438,8 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
             risk = f"REJECTED: max positions per asset ({config.max_positions_per_asset}) reached for {asset}"
         if (opp.ticker, opp.side) in active_ticker_side:
             risk = "REJECTED: duplicate same strike/side exposure"
-        if btc_event_key(opp.ticker) in active_event_keys:
-            risk = "REJECTED: existing position in same close bucket/event"
+        if btc_event_key(opp.ticker) in reserved_event_keys:
+            risk = "REJECTED: existing/recent fill in same close bucket/event"
 
         # Correlation guard
         correlation_penalty = 1.0
@@ -1457,6 +1477,8 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
         if risk == "APPROVED" and execute:
             ex_ticket = executor_ticket(opp, size, actual_spot, ms_obj)
             executor_results.append(run_executor(ex_ticket, dry_run=config.dry_run or not config.auto_trade_enabled))
+            reserved_event_keys.add(btc_event_key(opp.ticker))
+            active_ticker_side.add((opp.ticker, opp.side))
             break
 
     # 5b. HOURLY risk gates
@@ -1471,6 +1493,7 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
         hourly_total_count = len(hourly_positions)
         hourly_asset_exposure = sum(_num(p.get("market_exposure_dollars")) for p in hourly_asset_positions)
         hourly_total_exposure = sum(_num(p.get("market_exposure_dollars")) for p in hourly_positions)
+        curr_asset_count = crypto_by_asset_count.get(asset, 0)
 
         is_live = asset in hc.live_eligible
         is_watchlist = not is_live
@@ -1492,6 +1515,16 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
             risk = f"REJECTED: hourly NO in uptrend — price is rising, NO below current price is a losing bet"
 
         # Hourly position caps
+        # Enforce both hourly-specific caps and the global crypto caps.  The
+        # global caps are the live safety boundary after enabling multiple
+        # assets; without these checks a BTC position can be open while a
+        # separate ETH hourly ticket is still marked APPROVED.
+        if crypto_position_count >= config.max_open_crypto_positions:
+            risk = "REJECTED: max open crypto positions reached"
+        if curr_asset_count >= config.max_positions_per_asset:
+            risk = f"REJECTED: max positions per asset ({config.max_positions_per_asset}) reached for {asset}"
+        if total_crypto_exposure >= config.max_total_crypto_exposure_usd:
+            risk = f"REJECTED: max total crypto exposure (${config.max_total_crypto_exposure_usd:.0f}) reached"
         if hourly_total_count >= hc.max_hourly_positions_total:
             risk = f"REJECTED: max hourly positions ({hc.max_hourly_positions_total}) reached"
         if hourly_asset_count >= hc.max_hourly_positions_per_asset:
@@ -1514,6 +1547,9 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
         # Duplicate strike/side
         if (opp.ticker, opp.side) in active_ticker_side:
             risk = "REJECTED: duplicate same strike/side exposure"
+
+        if btc_event_key(opp.ticker) in reserved_event_keys:
+            risk = "REJECTED: existing/recent fill in same close bucket/event"
 
         if is_watchlist or not is_live:
             size = PositionSize(0, 0.0, f"hourly {asset} watchlist — no live trading")
@@ -1539,6 +1575,8 @@ def run_scan(execute: bool = False) -> dict[str, Any]:
         if risk == "APPROVED" and execute:
             ex_ticket = executor_ticket(opp, size, actual_spot, ms_obj)
             executor_results.append(run_executor(ex_ticket, dry_run=config.dry_run or not config.auto_trade_enabled))
+            reserved_event_keys.add(btc_event_key(opp.ticker))
+            active_ticker_side.add((opp.ticker, opp.side))
             break
 
     # 6. Hold-to-resolution check (covers both daily and hourly positions)
